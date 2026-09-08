@@ -315,6 +315,20 @@ class CosmosPredict2Pipeline(BasePipeline):
         for name, p in self.transformer.named_parameters():
             p.original_name = name
 
+        # Ported from the Anima Standalone Trainer (commit 81b139f): for the
+        # 40-layer expanded checkpoint, freeze inherited weights and train only
+        # the 12 inserted interleaved blocks.
+        if self.model_config.get('freeze_inserted_only_training', False):
+            from utils.block_freeze import apply_inserted_only_training_freeze
+            apply_inserted_only_training_freeze(self.transformer)
+            # Mirror the reference: keep the (pretrained) llm_adapter trainable
+            # when it has a non-zero lr.
+            if self.use_llm_adapter and hasattr(self.transformer, 'llm_adapter'):
+                base_lr = self.config.get('optimizer', {}).get('lr', None)
+                llm_adapter_lr = self.model_config.get('llm_adapter_lr', base_lr)
+                if llm_adapter_lr not in (None, 0):
+                    self.transformer.llm_adapter.requires_grad_(True)
+
     def get_vae(self):
         return self.vae.model
 

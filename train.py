@@ -699,6 +699,23 @@ if __name__ == '__main__':
         args = []
         kwargs = {k: v for k, v in optim_config.items() if k not in ['type', 'gradient_release']}
 
+        # Standalone Muon optimizer (ported from the Anima Standalone Trainer's
+        # muon_optimizer.py). Uses the muon-optimizer package's
+        # SingleDeviceMuonWithAuxAdam; see optimizers/muon.py. Requires
+        # `pip install muon-optimizer`.
+        if optim_type_lower == 'muon':
+            from optimizers import muon as muon_optim
+            if optim_config.get('gradient_release', False):
+                raise ValueError("optimizer type 'muon' is not compatible with gradient_release.")
+            zero_stage = ds_config.get('zero_optimization', {}).get('stage', 0)
+            if zero_stage >= 2:
+                raise ValueError("optimizer type 'muon' requires ZeRO stage 0 or 1 (ZeRO 2/3 shard gradients/params "
+                                 "and are incompatible with the Muon optimizer's per-parameter state).")
+            elif zero_stage == 1:
+                print("WARNING: optimizer type 'muon' with ZeRO stage 1: Muon momentum state will be sharded by "
+                      "ZeRO's partitioning, which is untested. ZeRO stage 0 is recommended.")
+            return muon_optim.build_muon_optimizer(model, model_parameters, optim_config)
+
         # When muon_lr is absent, the trainer's default Moonlight RMS-matched
         # scaling is used instead (lr is in AdamW units).
         muon_lr = kwargs.pop('muon_lr', None)
