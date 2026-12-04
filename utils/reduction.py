@@ -10,7 +10,11 @@ from multiprocess.util import register_after_fork
 from typing import Union
 
 import torch
-from torch._namedtensor_internals import check_serializing_named_tensor
+try:
+    from torch._namedtensor_internals import check_serializing_named_tensor
+except ImportError:
+    def check_serializing_named_tensor(tensor):
+        pass
 
 
 try:
