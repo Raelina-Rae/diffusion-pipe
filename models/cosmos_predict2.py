@@ -135,6 +135,12 @@ def get_dit_config(state_dict, key_prefix=''):
         dit_config["num_blocks"] = 20
         dit_config["num_heads"] = 20
 
+    # Detect the actual number of blocks from the checkpoint (e.g. Anima 2.9B has 40 blocks instead of 28).
+    block_prefix = '{}blocks.'.format(key_prefix)
+    block_indices = [int(k[len(block_prefix):].split('.')[0]) for k in state_dict if k.startswith(block_prefix)]
+    if block_indices:
+        dit_config["num_blocks"] = max(block_indices) + 1
+
     if dit_config["in_channels"] == 16:
         dit_config["extra_per_block_abs_pos_emb"] = False
         dit_config["rope_h_extrapolation_ratio"] = 4.0
@@ -308,6 +314,20 @@ class CosmosPredict2Pipeline(BasePipeline):
         self.transformer.train()
         for name, p in self.transformer.named_parameters():
             p.original_name = name
+
+        # Ported from the Anima Standalone Trainer (commit 81b139f): for the
+        # 40-layer expanded checkpoint, freeze inherited weights and train only
+        # the 12 inserted interleaved blocks.
+        if self.model_config.get('freeze_inserted_only_training', False):
+            from utils.block_freeze import apply_inserted_only_training_freeze
+            apply_inserted_only_training_freeze(self.transformer)
+            # Mirror the reference: keep the (pretrained) llm_adapter trainable
+            # when it has a non-zero lr.
+            if self.use_llm_adapter and hasattr(self.transformer, 'llm_adapter'):
+                base_lr = self.config.get('optimizer', {}).get('lr', None)
+                llm_adapter_lr = self.model_config.get('llm_adapter_lr', base_lr)
+                if llm_adapter_lr not in (None, 0):
+                    self.transformer.llm_adapter.requires_grad_(True)
 
     def get_vae(self):
         return self.vae.model
@@ -502,6 +522,11 @@ class CosmosPredict2Pipeline(BasePipeline):
                 param_groups.append({'params': params, 'lr': lr})
 
         return param_groups
+
+    def get_muon_exclude_prefixes(self):
+        if self.model_config.get('muon_exclude_llm_adapter', True):
+            return ['llm_adapter.']
+        return []
 
     def get_loss_fn(self):
         contrastive_lambda = self.contrastive_flow_lambda

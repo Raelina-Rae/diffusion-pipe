@@ -24,6 +24,7 @@ hydra-core
 easydict
 ftfy
 pytorch-optimizer
+muon-optimizer==0.1.0
 wandb
 optimum-quanto
 wheel
