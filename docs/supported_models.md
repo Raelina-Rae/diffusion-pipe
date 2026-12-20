@@ -25,6 +25,7 @@
 |Flux 2          |✅    |✅              |✅                |
 |Anima           |✅    |✅              |✅                |
 |LTX 2.3         |✅    |❌              |✅                |
+|MOSS-Image      |✅    |✅              |✅                |
 
 
 ## SDXL
@@ -604,3 +605,32 @@ I don't know what the shift value should be. I did one test run with shift=1 and
 `blocks_to_swap = 46` is the maximum for this model, and with that, it might barely fit in 24GB VRAM if the resolution, video length, and LoRA rank are all low enough. More VRAM or multiple GPUs + pipeline parallelism is better for this model though.
 
 LoRAs are saved in ComfyUI format. Full finetune is technically possible, but it would save only the diffusion model and not the packed checkpoint (which includes things like VAE, audio vocoder, etc). I can't test full finetune because I don't have enough VRAM.
+
+## MOSS-Image
+```
+[model]
+type = 'moss_image'
+diffusion_model = '/data2/imagegen_models/comfyui-models/moss_image_base_int8_convrot_attn.safetensors'
+vae = '/data2/imagegen_models/comfyui-models/flux2-vae.safetensors'
+text_encoders = [
+    {path = '/data2/imagegen_models/comfyui-models/qwen3.5_9b_int8_convrot.safetensors', type = 'moss_image'}
+]
+dtype = 'bfloat16'
+timestep_sample_method = 'logit_normal'
+shift = 3
+```
+All input models and saved models are in ComfyUI format. Requires `submodules/ComfyUI` at commit `6607f36b53c7b695b160ac5b52d595e9e3752a2d` or newer.
+
+### Sampling during training (optional)
+Sampling during training is supported for MOSS-Image (`pipeline_stages = 1`) using the same `sample = '/path/to/sample.toml'` setting as SDXL/Anima. Optional MOSS-Image sampling settings in `sample.toml` (defaults match the official MOSS-Image inference guide):
+```toml
+width = 1024
+height = 1024
+num_inference_steps = 50
+guidance_scale = 3.0
+shift = 5.0
+uncond_skip_layers = [22]   # set [] to disable SLG
+slg_start = 0.01            # leave first step at full CFG
+slg_stop = 1.0
+seed = 42
+```

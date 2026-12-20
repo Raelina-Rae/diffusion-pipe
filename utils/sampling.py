@@ -34,6 +34,9 @@ class SampleConfig:
     sampler: str
     prompts: list[SamplePrompt]
     shift: float | None = None
+    uncond_skip_layers: list[int] | None = None
+    slg_start: float | None = None
+    slg_stop: float | None = None
 
 
 def _load_sample_cfg(sample_cfg_path: str | Path) -> SampleConfig:
@@ -48,6 +51,16 @@ def _load_sample_cfg(sample_cfg_path: str | Path) -> SampleConfig:
             continue
         prompts.append(SamplePrompt(prompt=prompt, negative_prompt=(p.get("negative_prompt") or "")))
 
+    raw_skip = raw.get("uncond_skip_layers", raw.get("skip_layers", None))
+    if raw_skip is None:
+        uncond_skip_layers: list[int] | None = None
+    elif isinstance(raw_skip, int):
+        uncond_skip_layers = [raw_skip]
+    else:
+        uncond_skip_layers = [int(x) for x in raw_skip]
+
+    raw_slg_stop = raw.get("slg_stop", raw.get("slg_end", None))
+
     return SampleConfig(
         width=int(raw.get("width", 1024)),
         height=int(raw.get("height", 1024)),
@@ -60,6 +73,9 @@ def _load_sample_cfg(sample_cfg_path: str | Path) -> SampleConfig:
         sampler=str(raw.get("sampler", "euler")).lower(),
         prompts=prompts,
         shift=(float(raw["shift"]) if raw.get("shift") is not None else None),
+        uncond_skip_layers=uncond_skip_layers,
+        slg_start=(float(raw["slg_start"]) if raw.get("slg_start") is not None else None),
+        slg_stop=(float(raw_slg_stop) if raw_slg_stop is not None else None),
     )
 
 
@@ -149,6 +165,8 @@ def maybe_sample_during_training(
             saved = _sample_sdxl_in_memory(model, sample_cfg, out_dir, step=step)
         elif model_type in ("cosmos_predict2", "anima"):
             saved = _sample_cosmos_predict2_in_memory(model, sample_cfg, out_dir, step=step)
+        elif model_type == "moss_image":
+            saved = _sample_moss_image_in_memory(model, sample_cfg, out_dir, step=step)
         else:
             logger.warning(f"Sampling is not implemented for model.type={model_type!r}.")
 
@@ -628,5 +646,172 @@ def _sample_cosmos_predict2_in_memory(model: Any, sample_cfg: SampleConfig, out_
                 saved.append((out_path, f"{sp.prompt}\nNEG: {sp.negative_prompt}".strip()))
 
             sample_idx += 1
+    return saved
+
+
+def _sample_moss_image_in_memory(model: Any, sample_cfg: SampleConfig, out_dir: Path, step: int | None) -> list[tuple[Path, str]]:
+    """
+    Rectified-flow Euler sampler for MOSS-Image with two-pass Skip Layer Guidance (SLG).
+
+    Matches the official MOSS-Image inference guide defaults when omitted in sample config:
+      - shift = 5.0
+      - uncond_skip_layers = [22] (set [] to disable SLG)
+      - slg_start = 0.01, slg_stop = 1.0
+    Cond and uncond prompts are encoded separately so RoPE follows each prompt's true length.
+    """
+    diffusion_model = getattr(model, "diffusion_model", None)
+    vae = getattr(model, "vae", None)
+    text_encoders = getattr(model, "text_encoders", None)
+    if diffusion_model is None or vae is None or not text_encoders:
+        logger.warning("MOSS-Image sampling failed: model.diffusion_model, model.vae, or model.text_encoders is missing.")
+        return []
+
+    if sample_cfg.height % model.spatial_compression != 0 or sample_cfg.width % model.spatial_compression != 0:
+        logger.warning(
+            f"MOSS-Image sampling requires height/width divisible by {model.spatial_compression}, "
+            f"got {sample_cfg.width}x{sample_cfg.height}; rounding down."
+        )
+    latent_h = sample_cfg.height // model.spatial_compression
+    latent_w = sample_cfg.width // model.spatial_compression
+    if latent_h <= 0 or latent_w <= 0:
+        logger.warning(f"MOSS-Image sampling failed: invalid latent dimensions {latent_w}x{latent_h}.")
+        return []
+
+    import comfy.model_management
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = model.model_config["dtype"]
+    num_steps = max(1, int(sample_cfg.num_inference_steps))
+    shift = float(sample_cfg.shift) if sample_cfg.shift is not None else 5.0
+    cfg_scale = float(sample_cfg.guidance_scale)
+    use_cfg = cfg_scale != 1.0
+
+    skip_layers_raw = [22] if sample_cfg.uncond_skip_layers is None else list(sample_cfg.uncond_skip_layers)
+    num_layers = len(diffusion_model.layers)
+    skip_layers = [i for i in skip_layers_raw if 0 <= i < num_layers]
+    if len(skip_layers) != len(skip_layers_raw):
+        logger.warning(
+            f"MOSS-Image SLG layer indices out of range [0, {num_layers - 1}]: "
+            f"requested={skip_layers_raw}, using={skip_layers}"
+        )
+    slg_start = float(sample_cfg.slg_start) if sample_cfg.slg_start is not None else 0.01
+    slg_stop = float(sample_cfg.slg_stop) if sample_cfg.slg_stop is not None else 1.0
+
+    logger.info(
+        f"MOSS-Image sampling: shift={shift}, steps={num_steps}, cfg={cfg_scale}, "
+        f"uncond_skip_layers={skip_layers}, slg_start={slg_start}, slg_stop={slg_stop}"
+    )
+
+    # 1. Pre-encode all prompts first so the 9B text encoder can be unloaded before denoising.
+    te = text_encoders[0]
+    te.load_model_if_needed()
+    call_te = model.get_call_text_encoder_fn(te)
+
+    def _encode_single(text: str) -> tuple[torch.Tensor, torch.Tensor | None]:
+        out = call_te([text], [False])
+        embeds = out["text_embeds_0"].to("cpu", dtype=dtype)
+        mask = out["attention_mask_0"].to("cpu")
+        if bool(mask.all()):
+            return embeds, None
+        return embeds, mask.to(torch.bool)
+
+    encoded_prompts: list[tuple[SamplePrompt, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]] = []
+    try:
+        for sp in sample_cfg.prompts:
+            pos_emb, pos_mask = _encode_single(sp.prompt)
+            if use_cfg:
+                neg_emb, neg_mask = _encode_single(sp.negative_prompt or "")
+            else:
+                neg_emb, neg_mask = None, None
+            encoded_prompts.append((sp, pos_emb, pos_mask, neg_emb, neg_mask))
+    finally:
+        comfy.model_management.unload_all_models()
+        comfy.model_management.soft_empty_cache()
+
+    # 2. Run rectified-flow Euler denoising loop.
+    sigmas = torch.linspace(1.0, 0.0, num_steps + 1, dtype=torch.float32)
+    if shift != 1.0:
+        sigmas = (shift * sigmas) / (1.0 + (shift - 1.0) * sigmas)
+
+    generator = torch.Generator(device=device)
+    if sample_cfg.seed is not None:
+        generator.manual_seed(int(sample_cfg.seed))
+
+    if getattr(model.offloader, "blocks_to_swap", 0) == 0:
+        diffusion_model.to(device)
+    was_training = diffusion_model.training
+    diffusion_model.eval()
+
+    latents_to_decode: list[tuple[SamplePrompt, torch.Tensor]] = []
+    try:
+        for sp, pos_emb_cpu, pos_mask_cpu, neg_emb_cpu, neg_mask_cpu in encoded_prompts:
+            pos_emb = pos_emb_cpu.to(device=device, dtype=dtype)
+            pos_mask = pos_mask_cpu.to(device=device) if pos_mask_cpu is not None else None
+            neg_emb = neg_emb_cpu.to(device=device, dtype=dtype) if neg_emb_cpu is not None else None
+            neg_mask = neg_mask_cpu.to(device=device) if neg_mask_cpu is not None else None
+
+            for _ in range(sample_cfg.batch_size):
+                x = torch.randn(
+                    (1, diffusion_model.latent_channels, latent_h, latent_w),
+                    device=device,
+                    dtype=torch.float32,
+                    generator=generator,
+                )
+
+                step_desc = f"sample step {step}" if step is not None else "sampling"
+                pbar = tqdm(range(num_steps), desc=step_desc, leave=False)
+                for i in pbar:
+                    t_curr = float(sigmas[i].item())
+                    t_next = float(sigmas[i + 1].item())
+                    dt = t_curr - t_next
+                    progress = i / float(num_steps)
+                    slg_active = bool(skip_layers) and (slg_start <= progress <= slg_stop)
+                    t_tensor = torch.full((1,), t_curr, device=device, dtype=dtype)
+
+                    with torch.autocast("cuda", dtype=dtype):
+                        v_pos = model.forward_for_sampling(
+                            x.to(dtype), t_tensor, pos_emb, context_mask=pos_mask, skip_layers=None
+                        ).float()
+                        if use_cfg:
+                            v_neg = model.forward_for_sampling(
+                                x.to(dtype),
+                                t_tensor,
+                                neg_emb,
+                                context_mask=neg_mask,
+                                skip_layers=(skip_layers if slg_active else None),
+                            ).float()
+                            v = v_neg + cfg_scale * (v_pos - v_neg)
+                        else:
+                            v = v_pos
+
+                    x = x - v * dt
+                    slg_tag = f" slg={skip_layers}" if (use_cfg and slg_active) else ""
+                    pbar.set_postfix_str(f"t={t_curr:.3f} cfg={cfg_scale}{slg_tag}")
+                pbar.close()
+
+                latents_to_decode.append((sp, x.to("cpu")))
+    finally:
+        if was_training:
+            diffusion_model.train()
+
+    # 3. Decode latents with the Flux2 VAE and save PNGs.
+    vae.load_model_if_needed()
+    saved: list[tuple[Path, str]] = []
+    sample_idx = 0
+    try:
+        for sp, latents in latents_to_decode:
+            latents_out = model.latent_format.process_out(latents.to(device=device, dtype=torch.float32))
+            decoded = vae.decode(latents_out)  # (B, H, W, C) in [0, 1]
+            img = decoded[0].movedim(-1, 0).float().clamp(0, 1).cpu()
+            pil_img = torchvision.transforms.functional.to_pil_image(img)
+            stem = _gl_style_stem(step, sample_idx)
+            out_path = out_dir / f"{stem}.png"
+            pil_img.save(out_path)
+            saved.append((out_path, f"{sp.prompt}\nNEG: {sp.negative_prompt}".strip()))
+            sample_idx += 1
+    finally:
+        comfy.model_management.unload_all_models()
+        comfy.model_management.soft_empty_cache()
+
     return saved
 
